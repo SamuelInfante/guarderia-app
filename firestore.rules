@@ -1,0 +1,68 @@
+rules_version = '2';
+
+// REGLAS DE SEGURIDAD DE FIRESTORE
+// Pégalas en: Consola de Firebase > Firestore Database > Reglas > Publicar
+// (o publícalas con:  firebase deploy --only firestore:rules)
+//
+// Como la aplicación se ejecuta en el navegador, estas reglas son lo que realmente
+// protege los datos. Sin ellas, cualquiera podría leer o cambiar la base.
+
+service cloud.firestore {
+  match /databases/{database}/documents {
+
+    // ---------- Funciones de ayuda ----------
+    function iniciada() { return request.auth != null; }
+    function ruta(coleccion, id) { return /databases/$(database)/documents/$(coleccion)/$(id); }
+    function tienePerfil() { return iniciada() && exists(ruta('usuarios', request.auth.uid)); }
+    function perfil() { return get(ruta('usuarios', request.auth.uid)).data; }
+    function activa() { return tienePerfil() && perfil().activo == true; }
+    function esDirectora() { return activa() && perfil().rol == 'Directora'; }
+
+    // ---------- Marca de "ya existe la primera directora" ----------
+    match /config/{clave} {
+      allow get: if true;  // la pantalla de ingreso necesita saber si ya se configuró
+      allow create: if clave == 'inicializado'
+        && iniciada()
+        && !exists(ruta('config', 'inicializado'))
+        && getAfter(ruta('usuarios', request.auth.uid)).data.rol == 'Directora';
+    }
+
+    // ---------- Usuarios ----------
+    match /usuarios/{uid} {
+      // Cada persona puede leer su propio perfil; la directora, el de todos.
+      allow get: if iniciada() && (request.auth.uid == uid || esDirectora());
+      allow list: if esDirectora();
+
+      // La directora crea y edita usuarios. La primera directora se crea sola, una única vez.
+      allow create: if esDirectora()
+        || (request.auth.uid == uid
+            && request.resource.data.rol == 'Directora'
+            && !exists(ruta('config', 'inicializado'))
+            && existsAfter(ruta('config', 'inicializado')));
+      allow update: if esDirectora();
+      allow delete: if false;
+    }
+
+    // ---------- Proyectos ----------
+    match /proyectos/{id} {
+      allow read: if activa();
+      allow write: if esDirectora();
+    }
+
+    // ---------- Tareas ----------
+    match /tareas/{id} {
+      // La directora ve todas; cada docente solo las suyas.
+      allow read: if esDirectora()
+        || (activa() && resource.data.responsableUid == request.auth.uid);
+
+      allow create, delete: if esDirectora();
+
+      // Una docente solo puede cambiar el avance de SUS tareas (no el título, plazo ni responsable).
+      allow update: if esDirectora()
+        || (activa()
+            && resource.data.responsableUid == request.auth.uid
+            && request.resource.data.diff(resource.data).affectedKeys()
+                 .hasOnly(['avance', 'estado', 'fechaCompletada', 'seguimiento']));
+    }
+  }
+}
